@@ -73,6 +73,8 @@ def _library(device):
         lib.ck_temporal_last_error.restype=C.c_char_p
         lib.ck_temporal_sol_workspace.argtypes=[C.c_int]*3;lib.ck_temporal_sol_workspace.restype=C.c_int64
         lib.ck_temporal_sol.argtypes=[ptr]*7+[meta,C.c_float,C.c_float,C.c_uint64];lib.ck_temporal_sol.restype=C.c_int
+        if hasattr(lib,'ck_temporal_spark'):
+            lib.ck_temporal_spark.argtypes=[ptr]*8+[meta,C.c_float,C.c_float,C.c_float,C.c_uint64];lib.ck_temporal_spark.restype=C.c_int
         lib.ck_temporal_dense.argtypes=[ptr]*8+[meta,C.c_float,C.c_uint64];lib.ck_temporal_dense.restype=C.c_int
         _LIBRARIES[arch]=lib
     return _LIBRARIES[arch]
@@ -85,6 +87,16 @@ def is_available(device=None):
     major,minor=torch.cuda.get_device_capability(device)
     suffix='.dll' if sys.platform=='win32' else '.so'
     return (Path(__file__).parent/'backends/cuda/native_temporal'/(f'libck_temporal_sm{major}{minor}'+suffix)).is_file()
+
+
+def supports_spark(device=None):
+    if not is_available(device):
+        return False
+    device=torch.device('cuda') if device is None else torch.device(device)
+    try:
+        return hasattr(_library(device),'ck_temporal_spark')
+    except RuntimeError:
+        return False
 
 
 def _validate(q,k,v,policy):
@@ -132,24 +144,51 @@ def int8_attention(q,k,v,policy,*,scale=None):
         return out
 
 
-def sol_attn(q,k,v,policy,*,tau=1.3,token_aug=256,sink_q=(0,0),_exact_all_keys=False,_fixed_key_bias=None):
-    """One native Sol pipeline; temporal penalty fused in its exact consumer.
+def sol_attn(q,k,v,policy,*,tau=1.3,token_aug=256,sink_q=(0,0),topk_ratio=0.0,key_order_from=None,order=None,preserve_mass=False,mass_log=0.0,_exact_all_keys=False,_fixed_key_bias=None):
+    """One native Sol/Spark pipeline; temporal penalty (and optional redistribute
+    mass preservation) fused in its exact consumer.
 
     All conditioning keys are exact sinks. The remaining video keys retain
-    Sol's routing and pooled approximation. Private controls are test oracles.
+    Sol's routing/pooled approximation or Spark's key-grouped top-k + summary
+    tail. Private controls are test oracles.
     """
     _validate(q,k,v,policy)
     if not math.isfinite(tau) or not 0<=tau<=4:
         raise ValueError('sol-attn tau must be finite in [0,4]')
+    if not math.isfinite(topk_ratio) or not 0<=topk_ratio<1:
+        raise ValueError('sol-attn topk_ratio must be finite in [0,1)')
+    if not math.isfinite(mass_log):
+        raise ValueError('sol-attn mass_log must be finite')
+    if order is not None and key_order_from is not None:
+        raise ValueError('sol-attn: give order or key_order_from, not both')
+    if (order is not None or key_order_from is not None) and token_aug:
+        raise ValueError('spark-attn does not support token_aug')
     if token_aug not in (0,64,128,192,256):raise ValueError('Invalid token augmentation budget')
     n=q.shape[2];blocks=(n+63)//64
     if len(sink_q)!=2 or not 0<=sink_q[0]<=sink_q[1]<=blocks:raise ValueError('Invalid dense query block interval')
+    sink_end=blocks if _exact_all_keys else (policy.target_start+63)//64
+    use_spark=bool(topk_ratio>0 or order is not None or key_order_from is not None or preserve_mass)
     with torch.cuda.device(q.device):
         lib=_library(q.device);heads=q.shape[1]
+        if use_spark and not hasattr(lib,'ck_temporal_spark'):
+            raise RuntimeError('Native temporal extension predates Spark-Attn support; rebuild the temporal overlay.')
         qn,kn,vn=[t.transpose(1,2) for t in (q,k,v)]
         # Kitchen producer uses aligned 16-byte loads; contiguous NHD is the
         # conservative fallback for unusual tensor views.
         qn,kn,vn=[t if t.stride(-1)==1 and t.data_ptr()%16==0 and all(t.shape[i]<=1 or t.stride(i)%8==0 for i in range(3)) else t.contiguous() for t in (qn,kn,vn)]
+        if key_order_from is not None:
+            start=int(key_order_from)
+            if start<sink_end*64:
+                raise ValueError(f'spark-attn key_order_from ({start}) must be >= exact sink prefix ({sink_end*64})')
+            if start<n:
+                from comfy_kitchen.backends.cuda import sol_key_order
+                order=sol_key_order(qn,kn,start)
+            else:
+                order=torch.arange(n,device=q.device,dtype=torch.int32).expand(1,heads,n).contiguous()
+        elif order is not None:
+            if order.dtype!=torch.int32 or tuple(order.shape)!=(1,heads,n) or order.device!=q.device:
+                raise ValueError(f'spark-attn order must be int32 [1,{heads},{n}] on {q.device}')
+            order=order.contiguous()
         size=lib.ck_temporal_sol_workspace(n,heads,token_aug);_checked(lib,size)
         workspace=torch.empty(size,dtype=torch.uint8,device=q.device)
         out=torch.empty((1,n,heads,128),dtype=q.dtype,device=q.device)
@@ -159,9 +198,16 @@ def sol_attn(q,k,v,policy,*,tau=1.3,token_aug=256,sink_q=(0,0),_exact_all_keys=F
             if _fixed_key_bias.shape!=(n,) or _fixed_key_bias.device!=q.device or not torch.isfinite(_fixed_key_bias).all():
                 raise ValueError('Invalid diagnostic key bias')
             fixed=(_fixed_key_bias.float()*math.log2(math.e)).contiguous()
-        sink_end=blocks if _exact_all_keys else (policy.target_start+63)//64
-        values=[n,heads,1 if q.dtype==torch.float16 else 0,sink_end,*sink_q,token_aug,*qn.stride()[:3],*kn.stride()[:3],*vn.stride()[:3]]
-        metadata=(C.c_int64*len(values))(*values)
-        status=lib.ck_temporal_sol(qn.data_ptr(),kn.data_ptr(),vn.data_ptr(),out.data_ptr(),workspace.data_ptr(),parameters.data_ptr(),None if fixed is None else fixed.data_ptr(),metadata,tau,128**-.5,torch.cuda.current_stream(q.device).cuda_stream)
+        if use_spark:
+            non_sink=max(0,blocks-sink_end)
+            topk_count=max(0,min(non_sink-1,max(1,round(float(topk_ratio)*non_sink)))) if topk_ratio>0 else -1
+            tail=2 if order is not None else 1
+            values=[n,heads,1 if q.dtype==torch.float16 else 0,sink_end,*sink_q,token_aug,*qn.stride()[:3],*kn.stride()[:3],*vn.stride()[:3],topk_count,tail,1 if preserve_mass else 0]
+            metadata=(C.c_int64*len(values))(*values)
+            status=lib.ck_temporal_spark(qn.data_ptr(),kn.data_ptr(),vn.data_ptr(),None if order is None else order.data_ptr(),out.data_ptr(),workspace.data_ptr(),parameters.data_ptr(),None if fixed is None else fixed.data_ptr(),metadata,tau,128**-.5,float(mass_log),torch.cuda.current_stream(q.device).cuda_stream)
+        else:
+            values=[n,heads,1 if q.dtype==torch.float16 else 0,sink_end,*sink_q,token_aug,*qn.stride()[:3],*kn.stride()[:3],*vn.stride()[:3]]
+            metadata=(C.c_int64*len(values))(*values)
+            status=lib.ck_temporal_sol(qn.data_ptr(),kn.data_ptr(),vn.data_ptr(),out.data_ptr(),workspace.data_ptr(),parameters.data_ptr(),None if fixed is None else fixed.data_ptr(),metadata,tau,128**-.5,torch.cuda.current_stream(q.device).cuda_stream)
         _checked(lib,status)
         return out.transpose(1,2)

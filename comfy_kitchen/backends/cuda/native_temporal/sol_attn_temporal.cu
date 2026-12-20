@@ -15,15 +15,10 @@
  * limitations under the License.
  */
 
-// Sol-Attn (arXiv 2607.24027) orchestration over one caller-allocated workspace:
-//   preprocess  quantize Q/K/V, pool K/V per block, routing threshold
-//   vtranspose  INT8 V^T for the exact stage's PV operand
-//   route       choose the routed blocks; approximate tail from the centroids
-//   exact       walk each routed list, resuming route's online softmax
-// Entry paths: `launch_sol_attn` (post-rope q/k/v) or the chunked producer
-// (`sol_producer_begin/chunk`, then `launch_sol_attn_core`). sm_80+, tuned
-// for sm_120; tensors are (B, T, H, 128) bf16 or fp16 (the chunked producer
-// takes bf16 only).
+// Sol-Attn / Spark-Attn temporal orchestration over one caller-allocated workspace.
+// Supports both Sol-Attn (tau threshold + optional token_aug) and Spark-Attn
+// (per-head key grouping order + top-k routing + summary tail) with fused H3
+// temporal bias in the exact consumer.
 
 #include <cuda_runtime.h>
 #include <cstdint>
@@ -36,30 +31,26 @@
 // link instead of corrupting at runtime.
 void launch_sol_preprocess(const void*, const void*, const void*, void*, void*, void*,
                            void*, void*, void*, void*, void*, void*, void*, void*, void*,
-                           void*, const void*, const void*,
+                           void*, const void*, const void*, const void*,
                            int, int, int, int, int, int, int, int,
                            int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
                            int64_t, int64_t, int64_t, float, float, int, cudaStream_t);
 size_t sol_preprocess_scratch_bytes(int, int, int);
-void launch_sol_producer(const void*, const void*, const void*, const void*,
-                         const void*, const void*, void*, void*, void*, void*,
-                         void*, void*, void*, void*, void*, void*, void*, void*,
-                         const void*, float, int, bool, int, int, int, int, int, int, int,
-                         cudaStream_t);
-void launch_sol_finish(void*, void*, void*, void*, const void*, const void*, void*,
-                       const void*, int, int, int, int, int, int, float, float,
-                       cudaStream_t);
 void launch_sol_vtranspose(const void*, const void*, void*, void*, int, int, int, int,
-                           int64_t, int64_t, int64_t, int, cudaStream_t);
+                           int64_t, int64_t, int64_t, int, cudaStream_t, const void*);
 void launch_sol_route(const void*, const void*, const void*, const void*, const void*,
                       const void*, const void*, void*, void*, void*, void*, void*, void*,
                       void*, const void*, int,
                       int, int, int, int, int, int, int, int, int, int, int, int,
-                      float, cudaStream_t);
+                      float, cudaStream_t, int, const void*);
+void launch_sol_topk_threshold(const void*, void*, int, int, int, int, int, int, cudaStream_t);
+void launch_sol_summary(const void*, const void*, const void*, const void*, void*, void*, void*, void*,
+                        int, int, int, int, int, int, int, float, cudaStream_t);
 void launch_sol_exact_temporal(const void*, const void*, const void*, const void*, const void*,
                       const void*, const void*, const void*, const void*, const void*,
                       const void*, const void*, const void*, const void*, int, void*,
-                      int, int, int, int, int, int, float, int, const float*, cudaStream_t);
+                      int, int, int, int, int, int, float, int, const float*, int, float, cudaStream_t,
+                      const void*, const void*, const void*, const void*, const void*, const void*, int);
 void launch_sol_token(const void*, const void*, const void*, void*, void*, void*, void*,
                       const void*, const void*, const void*, void*, void*,
                       void*, void*, void*, void*, void*, void*, void*, void*, void*,
@@ -71,15 +62,14 @@ namespace {
 constexpr int HD = sol::HEAD_DIM;
 constexpr int BLK = sol::BLOCK;
 
-inline size_t align16(size_t n) { return (n + 15u) & ~(size_t)15u; }
+inline size_t align_slot(size_t n) { return (n + 127u) & ~(size_t)127u; }
 
-// Workspace carve-up, a function of the shape and the token budget; exported by sol_attn_plan.
 struct Plan {
     int Tp, NTB, NPAD, NQ;
     size_t qiP, qs, kiP, ksb, vTi, vsc, kciP, kcs, vcT, thr, cen8, cens;
     size_t idx, cnt, oPart, mPart, lPart, statsV, qmean, vRow, tokIdx, tokCnt, tokRef, tokHist, tokBits;
     size_t tokTiles, tokTileCnt, gCen8, gCens, gRef, gBits;
-    size_t tokPartO, tokPartM, tokPartL, scratch, total;
+    size_t tokPartO, tokPartM, tokPartL, skiP, sksb, svT, scratch, total;
 
     Plan(int B, int T, int H, int n_tok) {
         NTB = (T + BLK - 1) / BLK;
@@ -88,7 +78,7 @@ struct Plan {
         NQ = (T + BLK - 1) / BLK;
         const size_t bh = (size_t)B * H, tok = (size_t)B * T * H;
         size_t o = 0;
-        auto take = [&](size_t bytes) { const size_t s = o; o = align16(o + bytes); return s; };
+        auto take = [&](size_t bytes) { const size_t s = o; o = align_slot(o + bytes); return s; };
         qiP     = take(tok * HD);
         qs      = take(tok * sizeof(float));
         kiP     = take(bh * Tp * HD);
@@ -114,8 +104,8 @@ struct Plan {
         const size_t NG = (NQ + sol::TOK_GROUP - 1) / sol::TOK_GROUP, W = (NTB + 31) / 32;
         vRow    = take(on * bh * Tp * HD);
         tokRef  = take(on * bh * NQ * sizeof(float));             // per query block (route)
-        tokBits = take(on * bh * NQ * W * sizeof(uint32_t));
-        gCen8   = take(on * bh * NG * HD);                         // per group
+        tokBits = take(bh * NQ * W * sizeof(uint32_t));           // also the summary tail's mask
+        gCen8   = take(on * bh * NG * HD);                        // per group
         gCens   = take(on * bh * NG * sizeof(float));
         gRef    = take(on * bh * NG * sizeof(float));
         gBits   = take(on * bh * NG * W * sizeof(uint32_t));
@@ -129,6 +119,10 @@ struct Plan {
         tokPartO = take(on * parts * HD * sizeof(uint16_t));   // bf16 partial o
         tokPartM = take(on * parts * sizeof(float));
         tokPartL = take(on * parts * sizeof(float));
+        // summary tail: one virtual key per key block
+        skiP    = take(bh * NPAD * HD);
+        sksb    = take(bh * NPAD * 2 * sizeof(float));
+        svT     = take(bh * HD * NPAD);
         scratch = take(sol_preprocess_scratch_bytes(B, H, NPAD));
         total = o;
     }
@@ -141,6 +135,8 @@ void validate_token_aug(int n_tok) {
 }
 
 void validate_shape(int batch, int seq_len, int num_heads) {
+    if (batch <= 0 || seq_len <= 0 || num_heads <= 0)
+        throw std::runtime_error("sol_attn: batch, seq_len and num_heads must be positive");
     if ((seq_len + BLK - 1) / BLK > 65535)
         throw std::runtime_error("sol_attn: seq_len too long for 16-bit block ids");
     // gridDim.y for every stage.
@@ -148,25 +144,43 @@ void validate_shape(int batch, int seq_len, int num_heads) {
         throw std::runtime_error("sol_attn: batch * num_heads exceeds the 65535 grid limit");
 }
 
-// route + exact over a populated workspace. The cudaGetLastError covers every
-// stage launched before it; without it a rejected launch leaves route's
-// handover values in `out`.
-void run_route_exact(const Plan& p, char* w, const void* ext_threshold, void* out,
+void run_route_exact(const Plan& p, char* w, void* out,
                      const void* blen, int tail,
                      int batch, int seq_len, int num_heads,
                      int sink_start, int sink_end, int sink_q_start, int sink_q_end,
-                     float scale_log2, int elem, int n_tok, const float* temporal, cudaStream_t stream)
+                     float scale_log2, int elem, int n_tok, const float* temporal,
+                     int preserve_mass, float mass_log,
+                     cudaStream_t stream, const void* ord, int topk_count)
 {
-    // top-k mode: the caller supplies the per-query-block threshold
-    const void* thr = ext_threshold ? ext_threshold : (const void*)(w + p.thr);
-    // with token routing route also flags the unrouted blocks and leaves their tail to the token stage
+    if (tail < 0 || tail > 2)
+        throw std::runtime_error("sol_attn: tail must be 0, 1 or 2, got " + std::to_string(tail));
+    if (ord && n_tok)
+        throw std::runtime_error("sol_attn: a row order takes no token_aug");
+    const bool summary = tail == 2;
+    if (summary && !ord)
+        throw std::runtime_error("sol_attn: the per-row tail (tail 2) needs a row order");
+    if (summary)
+        launch_sol_summary(w + p.kiP, w + p.ksb, w + p.vTi, w + p.qmean, w + p.scratch,
+                           w + p.skiP, w + p.sksb, w + p.svT,
+                           batch, seq_len, p.Tp, num_heads, p.NTB, p.NPAD, p.NQ, scale_log2, stream);
+    const int diag_lo = ord ? 0 : -1;
+    const int diag_span = ord ? 0 : 2;
+    const void* thr = w + p.thr;
+    if (topk_count >= 0) {
+        launch_sol_route(w + p.cen8, w + p.cens, w + p.kciP, w + p.kcs, w + p.vcT, w + p.vsc,
+                         thr, w + p.idx, w + p.cnt, w + p.oPart, w + p.mPart, w + p.lPart, nullptr, nullptr,
+                         blen, tail, batch, seq_len, num_heads, p.NTB, p.NPAD, p.NQ,
+                         sink_start, sink_end, sink_q_start, sink_q_end, diag_lo, diag_span,
+                         scale_log2, stream, 1, nullptr);
+        launch_sol_topk_threshold(w + p.idx, w + p.thr, batch * num_heads, p.NTB, p.NQ,
+                                  topk_count, sink_start, sink_end, stream);
+    }
     launch_sol_route(w + p.cen8, w + p.cens, w + p.kciP, w + p.kcs, w + p.vcT, w + p.vsc,
                      thr, w + p.idx, w + p.cnt, w + p.oPart, w + p.mPart, w + p.lPart,
-                     n_tok ? w + p.tokRef : nullptr, n_tok ? w + p.tokBits : nullptr,
+                     n_tok ? w + p.tokRef : nullptr, (n_tok || summary) ? w + p.tokBits : nullptr,
                      blen, tail, batch, seq_len, num_heads, p.NTB, p.NPAD, p.NQ,
-                     sink_start, sink_end, sink_q_start, sink_q_end,
-                     /*diag_lo=*/-1, /*diag_span=*/2,   // self-attention: queries and keys share one grid
-                     scale_log2, stream);
+                     sink_start, sink_end, sink_q_start, sink_q_end, diag_lo, diag_span,
+                     scale_log2, stream, 0, nullptr);
     if (n_tok)
         launch_sol_token(w + p.qmean, w + p.tokRef, w + p.tokBits,
                          w + p.gCen8, w + p.gCens, w + p.gRef, w + p.gBits,
@@ -180,89 +194,26 @@ void run_route_exact(const Plan& p, char* w, const void* ext_threshold, void* ou
                      w + p.idx, w + p.cnt, w + p.oPart, w + p.mPart, w + p.lPart,
                      w + p.vRow, w + p.tokIdx, w + p.tokCnt, n_tok, out,
                      batch, seq_len, p.Tp, num_heads, p.NQ, p.NTB,
-                     scale_log2, elem, temporal, stream);
+                     scale_log2, elem, temporal, preserve_mass, mass_log, stream, ord, nullptr,
+                     summary ? w + p.skiP : nullptr, summary ? w + p.sksb : nullptr,
+                     summary ? w + p.svT : nullptr, summary ? w + p.tokBits : nullptr, p.NPAD);
     const cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess)
         throw std::runtime_error(std::string("sol_attn: kernel launch failed: ")
                                  + cudaGetErrorString(err));
 }
 
-}  // namespace
-
-// Plan dims and slot offsets, in the order sol_attn_plan_names lists them.
-extern "C" const char* const sol_attn_plan_names[] = {
-    "Tp", "NTB", "NPAD", "NQ",
-    "qiP", "qs", "kiP", "ksb", "vTi", "vsc", "kciP", "kcs", "vcT", "thr", "cen8", "cens",
-    "idx", "cnt", "oPart", "mPart", "lPart", "statsV", "qmean",
-    "vRow", "tokIdx", "tokCnt", "tokRef", "tokHist", "tokBits", "tokTiles", "tokTileCnt",
-    "gCen8", "gCens", "gRef", "gBits", "tokPartO", "tokPartM", "tokPartL",
-    "scratch", "total", nullptr,
-};
-// Writes the values into out[0..count) and returns count; writes nothing if
-// cap < count, so a caller with a fixed buffer can detect a grown Plan.
-extern "C" int sol_attn_plan(int batch, int seq_len, int num_heads, int n_tok, int64_t* out, int cap) {
-    validate_token_aug(n_tok);
-    const Plan p(batch, seq_len, num_heads, n_tok);
-    const int64_t v[] = {
-        p.Tp, p.NTB, p.NPAD, p.NQ,
-        (int64_t)p.qiP, (int64_t)p.qs, (int64_t)p.kiP, (int64_t)p.ksb, (int64_t)p.vTi,
-        (int64_t)p.vsc, (int64_t)p.kciP, (int64_t)p.kcs, (int64_t)p.vcT, (int64_t)p.thr,
-        (int64_t)p.cen8, (int64_t)p.cens, (int64_t)p.idx, (int64_t)p.cnt, (int64_t)p.oPart,
-        (int64_t)p.mPart, (int64_t)p.lPart, (int64_t)p.statsV, (int64_t)p.qmean,
-        (int64_t)p.vRow, (int64_t)p.tokIdx, (int64_t)p.tokCnt, (int64_t)p.tokRef, (int64_t)p.tokHist,
-        (int64_t)p.tokBits, (int64_t)p.tokTiles, (int64_t)p.tokTileCnt,
-        (int64_t)p.gCen8, (int64_t)p.gCens, (int64_t)p.gRef, (int64_t)p.gBits,
-        (int64_t)p.tokPartO, (int64_t)p.tokPartM, (int64_t)p.tokPartL,
-        (int64_t)p.scratch, (int64_t)p.total,
-    };
-    const int count = (int)(sizeof(v) / sizeof(v[0]));
-    if (cap >= count)
-        for (int i = 0; i < count; ++i) out[i] = v[i];
-    return count;
-}
-
-// ---- chunked producer path ----
-extern "C" void sol_producer_begin(void* workspace, int batch, int seq_len,
-                                   int num_heads, int n_tok, cudaStream_t stream) {
-    validate_shape(batch, seq_len, num_heads);
-    validate_token_aug(n_tok);
-    const Plan p(batch, seq_len, num_heads, n_tok);
-    char* w = reinterpret_cast<char*>(workspace);
-    const size_t bh = (size_t)batch * num_heads;
-    // route reads vcT's pad columns; statsV is an atomicMax accumulator
-    cudaMemsetAsync(w + p.vcT, 0, bh * HD * p.NPAD * sizeof(uint16_t), stream);
-    cudaMemsetAsync(w + p.statsV, 0, bh * HD * sizeof(float), stream);
-}
-
-extern "C" void sol_producer_chunk(
-    void* workspace, const void* qkv, const void* fab,
-    const void* qw, const void* kw, const void* kmean, const void* vscale,
-    const void* blen, float rope_eps, int rot_dim, int t0, int M,
-    int batch, int seq_len, int num_heads, int n_tok, cudaStream_t stream)
-{
-    validate_token_aug(n_tok);
-    const Plan p(batch, seq_len, num_heads, n_tok);
-    char* w = reinterpret_cast<char*>(workspace);
-    launch_sol_producer(qkv, fab, qw, kw, kmean, vscale,
-                        w + p.qiP, w + p.qs, w + p.kiP, w + p.ksb,
-                        w + p.vTi, n_tok ? w + p.vRow : nullptr, w + p.vcT, w + p.scratch,
-                        w + p.cen8, w + p.cens, w + p.qmean, w + p.statsV,
-                        blen, rope_eps, rot_dim, /*split_half=*/false, t0, M, seq_len, p.Tp, num_heads,
-                        p.NPAD, p.NQ, stream);
-}
-
-// vscale: the [B*H, HD] f32 scale the producer quantized V with.
-// kmean_next / vamax_out ([B*H, HD] f32) receive this step's statistics.
 void launch_sol_attn_temporal(
     const void* q, const void* k, const void* v, void* out, void* workspace,
     int batch, int seq_len, int num_heads, int head_dim, int elem,
     float tau, float scale, const void* key_bias,
-    const void* ext_threshold, const void* blen, int tail,
+    const void* blen, int tail,
     int sink_start, int sink_end, int sink_q_start, int sink_q_end,
     int64_t qs_b, int64_t qs_t, int64_t qs_h,
     int64_t ks_b, int64_t ks_t, int64_t ks_h,
     int64_t vs_b, int64_t vs_t, int64_t vs_h,
-    int n_tok, const float* temporal, cudaStream_t stream)
+    int n_tok, const float* temporal, int preserve_mass, float mass_log, cudaStream_t stream,
+    const void* order, int topk_count)
 {
     if (head_dim != HD)
         throw std::runtime_error("sol_attn supports head_dim 128, got " + std::to_string(head_dim));
@@ -275,15 +226,18 @@ void launch_sol_attn_temporal(
     launch_sol_preprocess(q, k, v, w + p.qiP, w + p.qs, w + p.kiP, w + p.ksb,
                           w + p.kciP, w + p.kcs, w + p.vcT, w + p.thr,
                           w + p.cen8, w + p.cens, w + p.vsc, w + p.qmean, w + p.scratch,
-                          key_bias, blen,
+                          key_bias, blen, order,
                           batch, seq_len, seq_len, p.Tp, num_heads, p.NTB, p.NPAD, p.NQ,
                           qs_b, qs_t, qs_h, ks_b, ks_t, ks_h, vs_b, vs_t, vs_h,
                           tau, scale_log2, elem, stream);
     launch_sol_vtranspose(v, w + p.vsc, w + p.vTi, n_tok ? w + p.vRow : nullptr, batch, seq_len, p.Tp, num_heads,
-                          vs_b, vs_t, vs_h, elem, stream);
-    run_route_exact(p, w, ext_threshold, out, blen, tail, batch, seq_len, num_heads,
-                    sink_start, sink_end, sink_q_start, sink_q_end, scale_log2, elem, n_tok, temporal, stream);
+                          vs_b, vs_t, vs_h, elem, stream, order);
+    run_route_exact(p, w, out, blen, tail, batch, seq_len, num_heads,
+                    sink_start, sink_end, sink_q_start, sink_q_end,
+                    scale_log2, elem, n_tok, temporal, preserve_mass, mass_log, stream, order, topk_count);
 }
+
+}  // namespace
 
 #include "native_error.h"
 CK_TEMPORAL_EXPORT int64_t ck_temporal_sol_workspace(int T,int H,int n_tok) {
@@ -294,8 +248,20 @@ CK_TEMPORAL_EXPORT int ck_temporal_sol(const void* q,const void* k,const void* v
         const float* temporal,const float* key_bias,const int64_t* m,float tau,float scale,uint64_t stream) {
     try {
         launch_sol_attn_temporal(q,k,v,out,workspace,1,m[0],m[1],128,m[2],tau,scale,key_bias,
-            nullptr,nullptr,1,0,m[3],m[4],m[5],
-            m[7],m[8],m[9],m[10],m[11],m[12],m[13],m[14],m[15],m[6],temporal,(cudaStream_t)stream);
+            nullptr,1,0,m[3],m[4],m[5],
+            m[7],m[8],m[9],m[10],m[11],m[12],m[13],m[14],m[15],m[6],temporal,0,0.f,(cudaStream_t)stream,
+            nullptr,-1);
+        return 0;
+    } catch(const std::exception& e) {ck_temporal_set_error(e.what());return -1;}
+}
+CK_TEMPORAL_EXPORT int ck_temporal_spark(const void* q,const void* k,const void* v,const void* order,
+        void* out,void* workspace,const float* temporal,const float* key_bias,const int64_t* m,
+        float tau,float scale,float mass_log,uint64_t stream) {
+    try {
+        launch_sol_attn_temporal(q,k,v,out,workspace,1,m[0],m[1],128,m[2],tau,scale,key_bias,
+            nullptr,(int)m[17],0,m[3],m[4],m[5],
+            m[7],m[8],m[9],m[10],m[11],m[12],m[13],m[14],m[15],m[6],temporal,(int)m[18],mass_log,(cudaStream_t)stream,
+            order,(int)m[16]);
         return 0;
     } catch(const std::exception& e) {ck_temporal_set_error(e.what());return -1;}
 }
