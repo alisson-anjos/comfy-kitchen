@@ -93,6 +93,9 @@ __global__ void SOL_EXACT_BOUNDS sol_exact_kernel(
     const int orig_q0 = (ORDERED && ord) ? ord[(int64_t)bh * T + min(q_row0, T - 1)] : q_row0;
     const int orig_q1 = (ORDERED && ord) ? ord[(int64_t)bh * T + min(q_row0 + 8, T - 1)] : (q_row0 + 8);
 
+    const int m_sa = (int)temporal[0], m_sb = (int)temporal[1];
+    const CkRowTime qrow[2] = {ck_row_time(orig_q0, q_row0 < T, temporal), ck_row_time(orig_q1, q_row0 + 8 < T, temporal)};
+
     uint32_t qa[KC][4];
     float qsc[2];
     {
@@ -204,6 +207,7 @@ __global__ void SOL_EXACT_BOUNDS sol_exact_kernel(
                     const int key_base = kbi * BK;
                     float tm_nat[2] = {-1e30f, -1e30f}, tm_bia[2] = {-1e30f, -1e30f};
                     float s_bia_val[NKT][4];
+                    const CkTileBias tb_ref = ck_tile_bias_rows(qrow, key_base, sa, sb, temporal);
                     #pragma unroll
                     for (int nt = 0; nt < NKT; ++nt) {
                         #pragma unroll
@@ -211,9 +215,8 @@ __global__ void SOL_EXACT_BOUNDS sol_exact_kernel(
                             const int row = e >> 1;
                             const int key = key_base + perm_key(nt * 8 + qd * 2 + (e & 1));
                             if (key >= sa && key < sb) {
-                                const int q_orig = row ? orig_q1 : orig_q0;
                                 const float sn = p_val[nt][e];
-                                const float sbv = sn + ck_temporal_bias(q_orig, key, temporal) * 1.4426950408889634f;
+                                const float sbv = sn + ck_tile_bias_at(tb_ref, qrow, row, key, sa, temporal);
                                 s_bia_val[nt][e] = sbv;
                                 tm_nat[row] = fmaxf(tm_nat[row], sn);
                                 tm_bia[row] = fmaxf(tm_bia[row], sbv);
@@ -301,23 +304,25 @@ __global__ void SOL_EXACT_BOUNDS sol_exact_kernel(
         bool has[2] = {true, true};
         tile_scores<false>(s_acc, ksb + kp_base + (int64_t)kbi0 * BK, qsc, qd, p_val, bmax);
         const int logical_key_base = kbi0 * BK;
-        const int sa_m = PRESERVE_MASS ? (int)temporal[0] : 0;
-        const int sb_m = PRESERVE_MASS ? (int)temporal[1] : 0;
+        // Only tiles holding motion keys can carry a penalty or a shift (uniform over the CTA).
+        const bool has_motion = logical_key_base < m_sb && logical_key_base + BK > m_sa;
+        if (has_motion && (qrow[0].in || qrow[1].in)) {
+            const CkTileBias tb = ck_tile_bias_rows(qrow, logical_key_base, m_sa, m_sb, temporal);
+            #pragma unroll
+            for (int nt = 0; nt < NKT; ++nt) {
+                #pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    // perm_key maps the MMA physical key slot back to its logical row.
+                    const int row = e >> 1, key = logical_key_base + perm_key(nt * 8 + qd * 2 + (e & 1));
+                    if (key >= m_sa && key < m_sb)
+                        p_val[nt][e] += ck_tile_bias_at(tb, qrow, row, key, m_sa, temporal) + (PRESERVE_MASS ? shift_log2[row] : 0.f);
+                }
+            }
+        }
         #pragma unroll
         for (int nt = 0; nt < NKT; ++nt) {
             #pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                const int row = e >> 1;
-                const int q_orig = row ? orig_q1 : orig_q0;
-                // perm_key maps the MMA physical key slot back to its logical row.
-                const int key = logical_key_base + perm_key(nt * 8 + qd * 2 + (e & 1));
-                float delta = ck_temporal_bias(q_orig, key, temporal) * 1.4426950408889634f;
-                if constexpr (PRESERVE_MASS) {
-                    if (key >= sa_m && key < sb_m) delta += shift_log2[row];
-                }
-                p_val[nt][e] += delta;
-                bmax[row] = fmaxf(bmax[row], p_val[nt][e]);
-            }
+            for (int e = 0; e < 4; ++e) bmax[e >> 1] = fmaxf(bmax[e >> 1], p_val[nt][e]);
         }
         cp_wait<NBUF - 2>();   // V(kb) has landed
         __syncthreads();
