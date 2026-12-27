@@ -28,3 +28,16 @@ def test_zero_penalty_and_one_frame_are_valid():
  valid(strength=0.,cap=0.)
  p=module.TemporalPolicy(0,2,4,7,2,3,(0.,))
  assert len(p.frame_times)==1
+
+def test_temporal_pruning_chunk_contract():
+ import inspect
+ sig=inspect.signature(module.sol_attn)
+ assert 'temporal_pruning_chunk' in sig.parameters
+ assert sig.parameters['temporal_pruning_chunk'].default==0
+ assert callable(module.supports_temporal_pruning)
+ for ok in (0,2048,4096):
+  module._validate_pruning_chunk(ok)
+
+@pytest.mark.parametrize('bad',[-1,64,100,127,True,2048.0,'4096'])
+def test_bad_temporal_pruning_chunk_is_rejected(bad):
+ with pytest.raises(ValueError):module._validate_pruning_chunk(bad)

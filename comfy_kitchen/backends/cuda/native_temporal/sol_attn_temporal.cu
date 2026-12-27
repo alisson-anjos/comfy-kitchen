@@ -50,7 +50,7 @@ void launch_sol_exact_temporal(const void*, const void*, const void*, const void
                       const void*, const void*, const void*, const void*, const void*,
                       const void*, const void*, const void*, const void*, int, void*,
                       int, int, int, int, int, int, float, int, const float*, int, float, cudaStream_t,
-                      const void*, const void*, const void*, const void*, const void*, const void*, int);
+                      const void*, const void*, const void*, const void*, const void*, const void*, int, int);
 void launch_sol_token(const void*, const void*, const void*, void*, void*, void*, void*,
                       const void*, const void*, const void*, void*, void*,
                       void*, void*, void*, void*, void*, void*, void*, void*, void*,
@@ -150,7 +150,7 @@ void run_route_exact(const Plan& p, char* w, void* out,
                      int sink_start, int sink_end, int sink_q_start, int sink_q_end,
                      float scale_log2, int elem, int n_tok, const float* temporal,
                      int preserve_mass, float mass_log,
-                     cudaStream_t stream, const void* ord, int topk_count)
+                     cudaStream_t stream, const void* ord, int topk_count, int enable_prune)
 {
     if (tail < 0 || tail > 2)
         throw std::runtime_error("sol_attn: tail must be 0, 1 or 2, got " + std::to_string(tail));
@@ -196,7 +196,7 @@ void run_route_exact(const Plan& p, char* w, void* out,
                      batch, seq_len, p.Tp, num_heads, p.NQ, p.NTB,
                      scale_log2, elem, temporal, preserve_mass, mass_log, stream, ord, nullptr,
                      summary ? w + p.skiP : nullptr, summary ? w + p.sksb : nullptr,
-                     summary ? w + p.svT : nullptr, summary ? w + p.tokBits : nullptr, p.NPAD);
+                     summary ? w + p.svT : nullptr, summary ? w + p.tokBits : nullptr, p.NPAD, enable_prune);
     const cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess)
         throw std::runtime_error(std::string("sol_attn: kernel launch failed: ")
@@ -213,7 +213,7 @@ void launch_sol_attn_temporal(
     int64_t ks_b, int64_t ks_t, int64_t ks_h,
     int64_t vs_b, int64_t vs_t, int64_t vs_h,
     int n_tok, const float* temporal, int preserve_mass, float mass_log, cudaStream_t stream,
-    const void* order, int topk_count)
+    const void* order, int topk_count, int enable_prune)
 {
     if (head_dim != HD)
         throw std::runtime_error("sol_attn supports head_dim 128, got " + std::to_string(head_dim));
@@ -234,7 +234,7 @@ void launch_sol_attn_temporal(
                           vs_b, vs_t, vs_h, elem, stream, order);
     run_route_exact(p, w, out, blen, tail, batch, seq_len, num_heads,
                     sink_start, sink_end, sink_q_start, sink_q_end,
-                    scale_log2, elem, n_tok, temporal, preserve_mass, mass_log, stream, order, topk_count);
+                    scale_log2, elem, n_tok, temporal, preserve_mass, mass_log, stream, order, topk_count, enable_prune);
 }
 
 }  // namespace
@@ -250,7 +250,7 @@ CK_TEMPORAL_EXPORT int ck_temporal_sol(const void* q,const void* k,const void* v
         launch_sol_attn_temporal(q,k,v,out,workspace,1,m[0],m[1],128,m[2],tau,scale,key_bias,
             nullptr,1,0,m[3],m[4],m[5],
             m[7],m[8],m[9],m[10],m[11],m[12],m[13],m[14],m[15],m[6],temporal,0,0.f,(cudaStream_t)stream,
-            nullptr,-1);
+            nullptr,-1,0);
         return 0;
     } catch(const std::exception& e) {ck_temporal_set_error(e.what());return -1;}
 }
@@ -258,10 +258,13 @@ CK_TEMPORAL_EXPORT int ck_temporal_spark(const void* q,const void* k,const void*
         void* out,void* workspace,const float* temporal,const float* key_bias,const int64_t* m,
         float tau,float scale,float mass_log,uint64_t stream) {
     try {
+        const int raw_flags = (int)m[18];
+        const int preserve_mass = raw_flags & 1;
+        const int enable_prune = ((raw_flags & 2) != 0 && key_bias == nullptr) ? 1 : 0;
         launch_sol_attn_temporal(q,k,v,out,workspace,1,m[0],m[1],128,m[2],tau,scale,key_bias,
             nullptr,(int)m[17],0,m[3],m[4],m[5],
-            m[7],m[8],m[9],m[10],m[11],m[12],m[13],m[14],m[15],m[6],temporal,(int)m[18],mass_log,(cudaStream_t)stream,
-            order,(int)m[16]);
+            m[7],m[8],m[9],m[10],m[11],m[12],m[13],m[14],m[15],m[6],temporal,preserve_mass,mass_log,(cudaStream_t)stream,
+            order,(int)m[16],enable_prune);
         return 0;
     } catch(const std::exception& e) {ck_temporal_set_error(e.what());return -1;}
 }

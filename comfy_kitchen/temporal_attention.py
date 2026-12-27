@@ -99,6 +99,120 @@ def supports_spark(device=None):
         return False
 
 
+def supports_temporal_pruning(device=None):
+    """True when the loaded native temporal kernel supports far-field pruning."""
+    return supports_spark(device)
+
+
+def _validate_pruning_chunk(chunk):
+    if isinstance(chunk, bool) or not isinstance(chunk, int):
+        raise ValueError('temporal_pruning_chunk must be an integer')
+    if chunk != 0 and (chunk <= 64 or chunk % 64 != 0):
+        raise ValueError(f'temporal_pruning_chunk must be 0 or a multiple of 64 > 64, got {chunk}')
+
+
+def _sol_key_order_chunked(q, k, start, chunk_tokens):
+    """Return int32 [B, H, T] key order grouping [start, T) inside local temporal chunks.
+
+    Supports both the newer upstream comfy_kitchen (_key_basis + _group_rows(feat, order, start))
+    and older installed releases (_feature_basis + _group_rows(feat)). Returns None if neither
+    helper API is available so callers can fall back to global sol_key_order without pruning.
+    """
+    from comfy_kitchen.backends import cuda as ck_cuda
+
+    batch, t, h, d = q.shape
+    n, bh, dev = t - start, batch * h, q.device
+    if n <= chunk_tokens:
+        return ck_cuda.sol_key_order(q, k, start)
+
+    order = torch.arange(t, device=dev, dtype=torch.int32).expand(bh, t).contiguous()
+    head_rows = lambda x, b, rows: x[b, rows].transpose(0, 1)  # noqa: E731
+
+    if hasattr(ck_cuda, '_key_basis') and hasattr(ck_cuda, '_group_rows'):
+        basis_rows = ck_cuda._SOL_GROUP_BASIS_ROWS
+        r = min(ck_cuda._SOL_GROUP_DIMS, d)
+
+        def sample(x, want):
+            step = max(1, n // want)
+            i = torch.arange(n // step, device=dev)
+            rows = start + i * step + (((i * 2654435769) & 0xFFFFFFFF) * step >> 32)
+            x = torch.cat([head_rows(x, b, rows) for b in range(batch)]).float()
+            x *= 127.0 / x.abs().amax(-1, keepdim=True).clamp_(min=1e-20)
+            return x.round_().to(torch.int8)
+
+        dir8, dsc, _ = ck_cuda._key_basis(
+            sample(q, basis_rows[0]),
+            sample(k, basis_rows[1]),
+            torch.zeros(bh, d, dtype=torch.float32, device=dev),
+        )
+        w = (dir8 * dsc.unsqueeze(-1)).transpose(1, 2).to(k.dtype)
+        feat = torch.empty(bh, n, r, dtype=torch.int8, device=dev)
+        for b in range(batch):
+            f = torch.bmm(head_rows(k, b, slice(start, None)), w[b * h:(b + 1) * h])
+            f *= 127.0 / torch.linalg.vector_norm(f, dim=-1, keepdim=True, dtype=torch.float32).clamp_(min=1e-12)
+            feat[b * h:(b + 1) * h] = f.round_()
+
+        n_full = n // chunk_tokens
+        full_n = n_full * chunk_tokens
+        feat_c = torch.zeros(bh, chunk_tokens + 1, r, dtype=torch.int8, device=dev)
+        chunk_ord = torch.empty(bh, chunk_tokens, dtype=torch.int32, device=dev)
+        for c in range(n_full):
+            c0 = c * chunk_tokens
+            c1 = c0 + chunk_tokens
+            feat_c[:, :chunk_tokens] = feat[:, c0:c1]
+            ck_cuda._group_rows(feat_c, chunk_ord, 0)
+            order[:, start + c0 : start + c1] = chunk_ord + (start + c0)
+
+        rem = n - full_n
+        if rem > 64:
+            feat_r = torch.zeros(bh, rem + 1, r, dtype=torch.int8, device=dev)
+            feat_r[:, :rem] = feat[:, full_n:]
+            rem_ord = torch.empty(bh, rem, dtype=torch.int32, device=dev)
+            ck_cuda._group_rows(feat_r, rem_ord, 0)
+            order[:, start + full_n : t] = rem_ord + (start + full_n)
+        return order.view(batch, h, t)
+
+    if hasattr(ck_cuda, '_feature_basis') and hasattr(ck_cuda, '_group_rows'):
+        basis_rows = ck_cuda._SOL_GROUP_BASIS_ROWS
+        r = min(ck_cuda._SOL_GROUP_DIMS, d)
+        step = max(1, n // basis_rows)
+        w = ck_cuda._feature_basis(
+            lambda: torch.cat([head_rows(q, b, slice(start, None, step)) for b in range(batch)]).float(),
+            lambda: torch.cat([head_rows(k, b, slice(start, None, step)) for b in range(batch)]).float(),
+            r,
+        ).to(k.dtype)
+        feat = torch.empty(bh, n, r, dtype=k.dtype, device=dev)
+        for b in range(batch):
+            torch.bmm(head_rows(k, b, slice(start, None)), w[b * h:(b + 1) * h], out=feat[b * h:(b + 1) * h])
+        feat /= torch.linalg.vector_norm(feat, dim=-1, keepdim=True, dtype=torch.float32).clamp_(min=1e-12)
+
+        n_full = n // chunk_tokens
+        full_n = n_full * chunk_tokens
+        if n_full > 0:
+            max_chunks_per_call = max(1, 65535 // max(bh, 1))
+            feat_full = feat[:, :full_n].view(bh, n_full, chunk_tokens, r)
+            for c0 in range(0, n_full, max_chunks_per_call):
+                c1 = min(n_full, c0 + max_chunks_per_call)
+                nc = c1 - c0
+                feat_c = torch.empty(bh * nc, chunk_tokens + 1, r, dtype=k.dtype, device=dev)
+                feat_c[:, :chunk_tokens] = feat_full[:, c0:c1].reshape(bh * nc, chunk_tokens, r)
+                feat_c[:, chunk_tokens] = 0
+                sub_ord = ck_cuda._group_rows(feat_c).to(torch.int32).view(bh, nc, chunk_tokens)
+                offsets = start + torch.arange(c0, c1, device=dev, dtype=torch.int32) * chunk_tokens
+                sub_ord.add_(offsets.view(1, nc, 1))
+                order[:, start + c0 * chunk_tokens : start + c1 * chunk_tokens] = sub_ord.reshape(bh, nc * chunk_tokens)
+
+        rem = n - full_n
+        if rem > 64:
+            feat_r = torch.empty(bh, rem + 1, r, dtype=k.dtype, device=dev)
+            feat_r[:, :rem] = feat[:, full_n:]
+            feat_r[:, rem] = 0
+            order[:, start + full_n : t] = (ck_cuda._group_rows(feat_r) + (start + full_n)).to(torch.int32)
+        return order.view(batch, h, t)
+
+    return None
+
+
 def _validate(q,k,v,policy):
     if q.ndim!=4 or q.shape!=k.shape or q.shape!=v.shape or q.shape[0]!=1 or q.shape[-1]!=128:
         raise ValueError('Native temporal CUDA attention requires matching [1,H,N,128] Q/K/V')
@@ -144,14 +258,18 @@ def int8_attention(q,k,v,policy,*,scale=None):
         return out
 
 
-def sol_attn(q,k,v,policy,*,tau=1.3,token_aug=256,sink_q=(0,0),topk_ratio=0.0,key_order_from=None,order=None,preserve_mass=False,mass_log=0.0,_exact_all_keys=False,_fixed_key_bias=None):
+def sol_attn(q,k,v,policy,*,tau=1.3,token_aug=256,sink_q=(0,0),topk_ratio=0.0,key_order_from=None,order=None,preserve_mass=False,mass_log=0.0,temporal_pruning_chunk=0,_exact_all_keys=False,_fixed_key_bias=None):
     """One native Sol/Spark pipeline; temporal penalty (and optional redistribute
-    mass preservation) fused in its exact consumer.
+    mass preservation and far-field temporal pruning) fused in its exact consumer.
 
     All conditioning keys are exact sinks. The remaining video keys retain
     Sol's routing/pooled approximation or Spark's key-grouped top-k + summary
-    tail. Private controls are test oracles.
+    tail. Setting temporal_pruning_chunk (e.g. 4096 or 2048) groups target keys
+    inside local temporal windows and folds pure-far motion-reference blocks
+    through their summary keys on clips with >= 24 latent frames. Private controls
+    are test oracles.
     """
+    _validate_pruning_chunk(temporal_pruning_chunk)
     _validate(q,k,v,policy)
     if not math.isfinite(tau) or not 0<=tau<=4:
         raise ValueError('sol-attn tau must be finite in [0,4]')
@@ -168,6 +286,21 @@ def sol_attn(q,k,v,policy,*,tau=1.3,token_aug=256,sink_q=(0,0),topk_ratio=0.0,ke
     if len(sink_q)!=2 or not 0<=sink_q[0]<=sink_q[1]<=blocks:raise ValueError('Invalid dense query block interval')
     sink_end=blocks if _exact_all_keys else (policy.target_start+63)//64
     use_spark=bool(topk_ratio>0 or order is not None or key_order_from is not None or preserve_mass)
+    fixed=None
+    if _fixed_key_bias is not None:
+        if _fixed_key_bias.shape!=(n,) or _fixed_key_bias.device!=q.device or not torch.isfinite(_fixed_key_bias).all():
+            raise ValueError('Invalid diagnostic key bias')
+        fixed=(_fixed_key_bias.float()*math.log2(math.e)).contiguous()
+    prune_active=bool(
+        temporal_pruning_chunk > 0
+        and key_order_from is not None
+        and order is None
+        and fixed is None
+        and policy.strength > 0
+        and policy.cap > 0
+        and len(policy.frame_times) >= 24
+        and (n - int(key_order_from)) > temporal_pruning_chunk * 4
+    )
     with torch.cuda.device(q.device):
         lib=_library(q.device);heads=q.shape[1]
         if use_spark and not hasattr(lib,'ck_temporal_spark'):
@@ -181,9 +314,17 @@ def sol_attn(q,k,v,policy,*,tau=1.3,token_aug=256,sink_q=(0,0),topk_ratio=0.0,ke
             if start<sink_end*64:
                 raise ValueError(f'spark-attn key_order_from ({start}) must be >= exact sink prefix ({sink_end*64})')
             if start<n:
-                from comfy_kitchen.backends.cuda import sol_key_order
-                order=sol_key_order(qn,kn,start)
+                if prune_active:
+                    chunked=_sol_key_order_chunked(qn,kn,start,temporal_pruning_chunk)
+                    if chunked is not None:
+                        order=chunked
+                    else:
+                        prune_active=False
+                if order is None:
+                    from comfy_kitchen.backends.cuda import sol_key_order
+                    order=sol_key_order(qn,kn,start)
             else:
+                prune_active=False
                 order=torch.arange(n,device=q.device,dtype=torch.int32).expand(1,heads,n).contiguous()
         elif order is not None:
             if order.dtype!=torch.int32 or tuple(order.shape)!=(1,heads,n) or order.device!=q.device:
@@ -193,16 +334,12 @@ def sol_attn(q,k,v,policy,*,tau=1.3,token_aug=256,sink_q=(0,0),topk_ratio=0.0,ke
         workspace=torch.empty(size,dtype=torch.uint8,device=q.device)
         out=torch.empty((1,n,heads,128),dtype=q.dtype,device=q.device)
         parameters=policy.tensor(q.device)
-        fixed=None
-        if _fixed_key_bias is not None:
-            if _fixed_key_bias.shape!=(n,) or _fixed_key_bias.device!=q.device or not torch.isfinite(_fixed_key_bias).all():
-                raise ValueError('Invalid diagnostic key bias')
-            fixed=(_fixed_key_bias.float()*math.log2(math.e)).contiguous()
         if use_spark:
             non_sink=max(0,blocks-sink_end)
             topk_count=max(0,min(non_sink-1,max(1,round(float(topk_ratio)*non_sink)))) if topk_ratio>0 else -1
             tail=2 if order is not None else 1
-            values=[n,heads,1 if q.dtype==torch.float16 else 0,sink_end,*sink_q,token_aug,*qn.stride()[:3],*kn.stride()[:3],*vn.stride()[:3],topk_count,tail,1 if preserve_mass else 0]
+            flags=(1 if preserve_mass else 0)|(2 if prune_active else 0)
+            values=[n,heads,1 if q.dtype==torch.float16 else 0,sink_end,*sink_q,token_aug,*qn.stride()[:3],*kn.stride()[:3],*vn.stride()[:3],topk_count,tail,flags]
             metadata=(C.c_int64*len(values))(*values)
             status=lib.ck_temporal_spark(qn.data_ptr(),kn.data_ptr(),vn.data_ptr(),None if order is None else order.data_ptr(),out.data_ptr(),workspace.data_ptr(),parameters.data_ptr(),None if fixed is None else fixed.data_ptr(),metadata,tau,128**-.5,float(mass_log),torch.cuda.current_stream(q.device).cuda_stream)
         else:
