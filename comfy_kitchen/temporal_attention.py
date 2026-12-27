@@ -14,6 +14,7 @@ import torch
 
 VERSION = 'h3_native_temporal_kernel_v1'
 _LIBRARIES = {}
+_FEATURE_PRUNING = 1  # bit 0 of ck_temporal_features()
 
 
 @dataclass(frozen=True)
@@ -75,6 +76,8 @@ def _library(device):
         lib.ck_temporal_sol.argtypes=[ptr]*7+[meta,C.c_float,C.c_float,C.c_uint64];lib.ck_temporal_sol.restype=C.c_int
         if hasattr(lib,'ck_temporal_spark'):
             lib.ck_temporal_spark.argtypes=[ptr]*8+[meta,C.c_float,C.c_float,C.c_float,C.c_uint64];lib.ck_temporal_spark.restype=C.c_int
+        if hasattr(lib,'ck_temporal_features'):
+            lib.ck_temporal_features.argtypes=[];lib.ck_temporal_features.restype=C.c_int
         lib.ck_temporal_dense.argtypes=[ptr]*8+[meta,C.c_float,C.c_uint64];lib.ck_temporal_dense.restype=C.c_int
         _LIBRARIES[arch]=lib
     return _LIBRARIES[arch]
@@ -100,8 +103,25 @@ def supports_spark(device=None):
 
 
 def supports_temporal_pruning(device=None):
-    """True when the loaded native temporal kernel supports far-field pruning."""
-    return supports_spark(device)
+    """True when the loaded native binary itself reports far-field pruning.
+
+    A binary older than this file still exports ck_temporal_spark but reads the
+    pruning flag as preserve_mass, so the symbol alone is not enough. The key-order
+    helpers of the installed Comfy Kitchen are needed too.
+    """
+    if not supports_spark(device):
+        return False
+    device=torch.device('cuda') if device is None else torch.device(device)
+    return _has_pruning(_library(device)) and _has_key_order_helpers()
+
+
+def _has_pruning(lib):
+    return hasattr(lib,'ck_temporal_features') and bool(lib.ck_temporal_features() & _FEATURE_PRUNING)
+
+
+def _has_key_order_helpers():
+    from comfy_kitchen.backends import cuda as ck_cuda
+    return hasattr(ck_cuda,'_group_rows') and (hasattr(ck_cuda,'_key_basis') or hasattr(ck_cuda,'_feature_basis'))
 
 
 def _validate_pruning_chunk(chunk):
@@ -266,7 +286,8 @@ def sol_attn(q,k,v,policy,*,tau=1.3,token_aug=256,sink_q=(0,0),topk_ratio=0.0,ke
     Sol's routing/pooled approximation or Spark's key-grouped top-k + summary
     tail. Setting temporal_pruning_chunk (e.g. 4096 or 2048) groups target keys
     inside local temporal windows and folds pure-far motion-reference blocks
-    through their summary keys on clips with >= 24 latent frames. Private controls
+    through their summary keys on clips with >= 24 latent frames. It is ignored when
+    the loaded binary has no pruning (see supports_temporal_pruning). Private controls
     are test oracles.
     """
     _validate_pruning_chunk(temporal_pruning_chunk)
@@ -305,6 +326,7 @@ def sol_attn(q,k,v,policy,*,tau=1.3,token_aug=256,sink_q=(0,0),topk_ratio=0.0,ke
         lib=_library(q.device);heads=q.shape[1]
         if use_spark and not hasattr(lib,'ck_temporal_spark'):
             raise RuntimeError('Native temporal extension predates Spark-Attn support; rebuild the temporal overlay.')
+        prune_active=prune_active and _has_pruning(lib)
         qn,kn,vn=[t.transpose(1,2) for t in (q,k,v)]
         # Kitchen producer uses aligned 16-byte loads; contiguous NHD is the
         # conservative fallback for unusual tensor views.

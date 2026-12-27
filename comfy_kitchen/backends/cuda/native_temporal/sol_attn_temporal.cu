@@ -254,6 +254,9 @@ CK_TEMPORAL_EXPORT int ck_temporal_sol(const void* q,const void* k,const void* v
         return 0;
     } catch(const std::exception& e) {ck_temporal_set_error(e.what());return -1;}
 }
+// Bitmask of optional features. Binaries without this symbol have none, and read
+// the pruning flag of ck_temporal_spark as preserve_mass. Bit 0: far-field pruning.
+CK_TEMPORAL_EXPORT int ck_temporal_features() { return 1; }
 CK_TEMPORAL_EXPORT int ck_temporal_spark(const void* q,const void* k,const void* v,const void* order,
         void* out,void* workspace,const float* temporal,const float* key_bias,const int64_t* m,
         float tau,float scale,float mass_log,uint64_t stream) {

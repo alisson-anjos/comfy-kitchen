@@ -41,3 +41,19 @@ def test_temporal_pruning_chunk_contract():
 @pytest.mark.parametrize('bad',[-1,64,100,127,True,2048.0,'4096'])
 def test_bad_temporal_pruning_chunk_is_rejected(bad):
  with pytest.raises(ValueError):module._validate_pruning_chunk(bad)
+
+class SparkOnly:
+ """A binary built before pruning existed: it has Spark, but no feature bitmask."""
+ def ck_temporal_spark(self):pass
+
+class WithFeatures(SparkOnly):
+ def __init__(self,bits):self.bits=bits
+ def ck_temporal_features(self):return self.bits
+
+@pytest.mark.parametrize('lib,expected',[(SparkOnly(),False),(WithFeatures(0),False),(WithFeatures(2),False),(WithFeatures(1),True)])
+def test_pruning_support_comes_from_the_binary(monkeypatch,lib,expected):
+ monkeypatch.setattr(module,'is_available',lambda device=None:True)
+ monkeypatch.setattr(module,'_library',lambda device:lib)
+ monkeypatch.setattr(module,'_has_key_order_helpers',lambda:True)
+ assert module.supports_spark('cuda') is True
+ assert module.supports_temporal_pruning('cuda') is expected
